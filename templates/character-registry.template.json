@@ -1,0 +1,63 @@
+{
+    "audio_spec": {
+        "sample_rate_hz": 24000,
+        "shard_target_mb": 950,
+        "speed": 1.25,
+        "target_bitrate_kbps": 160
+    },
+    "characters": [
+        {
+            "aliases": [
+                "<alias or form of address>"
+            ],
+            "basis": "<one line of textual evidence for the gender call>",
+            "gender": "male",
+            "name": "<protagonist name>",
+            "role": "protagonist",
+            "voice": "male"
+        },
+        {
+            "aliases": [],
+            "basis": "<one line of textual evidence>",
+            "gender": "female",
+            "name": "<main female character>",
+            "role": "main",
+            "voice": "female"
+        },
+        {
+            "aliases": [],
+            "basis": "no clear textual evidence yet; awaiting user confirmation",
+            "gender": "unknown",
+            "name": "<character whose gender is unclear>",
+            "role": "main",
+            "voice": "narrator"
+        }
+    ],
+    "converted_chapters": {
+        "from": 1,
+        "to": 0
+    },
+    "delivery": "<location the user specified for finished shards>",
+    "rules": [
+        "Assigned characters never change gender or voice unless the user explicitly asks",
+        "New chapters convert only after the converted range; old chapters are not redone",
+        "New characters are registered from textual evidence; undecidable ones get the narrator voice and are flagged for confirmation"
+    ],
+    "segments_total": 0,
+    "voices": {
+        "female": "<voice id>",
+        "language": "<language parameter>",
+        "male": "<voice id>",
+        "narrator": "<voice id>",
+        "series_id": "<series/session id if the TTS service needs one>",
+        "supporting": {
+            "<character name>": "<voice id>"
+        }
+    },
+    "work": {
+        "author": "<author>",
+        "source": "<source site or origin>",
+        "source_id": "<identifier at the source>",
+        "title": "<work title>"
+    }
+}

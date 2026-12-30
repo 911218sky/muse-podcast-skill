@@ -172,6 +172,99 @@ actually ends rather than on a cue-word list. System messages
 (task/status panels, counters) are always narration, never a
 character voice.
 
+#### Annotation tutorial (how to label, step by step)
+
+**Label set.** One label per turn, `label: text` per line. The
+bundled script emits `旁白` (narrator), `男角` (male voice), `女角`
+(female voice); a supporting character's label is the exact `voice`
+value recorded for them in the registry. Keep one label vocabulary
+for the whole work and make sure it matches what the TTS step
+expects — do not mix vocabularies between segments.
+
+**Decision order for every dialogue unit:**
+
+1. Explicit speech tag after the quote (`"…," A said`) or before it
+   (`A said: "…"`) → that speaker. The tag itself is narration.
+2. Pronoun tag (`she laughed`) with exactly one registry character
+   of that gender mentioned in the surrounding narration → that
+   character.
+3. Registry lookup: aliases and forms of address resolve to the
+   registered character and their locked voice.
+4. Context only (single mention nearby, turn-taking between two
+   speakers, continuation of the previous speaker) → a *guess*, not
+   a certainty; it goes to model judgement.
+5. Still unresolved, crowd noise, or unattributable → narrator.
+   Never guess a gender: register new characters from textual
+   evidence with a one-line `basis`, or as `unknown` → narrator and
+   flagged for the user.
+
+Narration, scene description, speech tags, chapter titles, and
+system messages are always narrator. Inner monologue takes the
+character's voice only when the speaker is clear.
+
+Worked example (invented text; A = male lead, B = female lead):
+
+```text
+Source:  The rain had not stopped all night. "We leave at dawn," A
+         said, tightening the strap. B laughed. "You said that
+         yesterday." A said nothing.
+旁白: The rain had not stopped all night.
+男角: We leave at dawn,
+旁白: A said, tightening the strap. B laughed.
+女角: You said that yesterday.
+旁白: A said nothing.
+```
+
+**Run the rule annotator first:**
+
+```bash
+python3 scripts/pre_annotate.py seg001.txt character-registry.json \
+  --out seg001.script.txt --uncertain seg001.uncertain.json
+```
+
+It splits narration/dialogue units, decides the certain ones
+(narration, explicit tags, single-candidate pronoun tags), and
+writes every uncertain unit to the JSON file with its unit index,
+dialogue text, ±30 characters of context, and the rule guess.
+
+**Judge only the uncertain units.** Give the model the uncertain
+list plus the registry character table (names, aliases, genders,
+voices) — not the whole segment — and require a bare unit-to-label
+map back, no rewritten text:
+
+```json
+{"12": "女角", "13": "男角", "27": "旁白"}
+```
+
+Apply it and re-render:
+
+```bash
+python3 scripts/pre_annotate.py seg001.txt character-registry.json \
+  --apply seg001.map.json --out seg001.script.txt
+```
+
+Repeat judgement in up to three rounds over whatever remains
+uncertain (parallel lanes each own a segment range and read their
+full source range, so turn-taking context is real). Short dialogue
+stays a dialogue unit — never merge it into narration to make the
+numbers look certain — and quotes spanning lines/segments are
+rejoined before labelling.
+
+**Sample-check before synthesis.** Take ~12 segments from front,
+middle, and back; compare every dialogue line's label against the
+source by hand/model review; error rate = wrong labels ÷ dialogue
+lines checked. Below 5% → synthesise. At or above 5% → fix the
+annotator/registry, re-label, and re-sample the same segments with
+the same counting method. Record the sampled segments, line count,
+and error rate in the work's progress notes.
+
+Common labelling mistakes: speech tag read in the character voice;
+narration after a chat message swallowed into the sender's turn;
+system/status text given to a character; supporting voice assigned
+to the wrong person with a similar name; gender flipped on pronoun
+tags when two same-gender characters are present (that is an
+uncertain unit, not a rule decision).
+
 ### 4. Verify coverage
 
 For each segment, compare the spoken text in the annotated script
@@ -278,6 +371,74 @@ positives, chapter-start error +0.035 to +0.048 s, longest natural
 silence 0.960 s against 2.366–2.413 s markers after speed-up. After
 trimming to ~0.8 s, the longest remaining silence in the finished
 files measured 0.928–0.958 s (natural pauses).
+
+#### Marker tutorial (tagging a pause so you can find it later)
+
+Think of each marker as a tag planted in the audio at a known
+position: you insert a pause that is far longer than any natural
+pause, then scan the finished file for long silences — every hit is
+a chapter boundary, and the hit's end time is where that chapter
+starts. Natural pauses are capped first so they can never be
+mistaken for tags.
+
+```text
+chapter N audio ── [3.0s silence tag] ── chapter N+1 audio ── [3.0s tag] ── chapter N+2
+                        ▲ silence_start        ▲ silence_end = chapter N+1 start
+```
+
+Step by step, per segment (example: 3 chapters in one segment, so
+2 tags; the first chapter needs no tag, it starts at the segment
+start):
+
+1. **Cap natural pauses** in each chapter file before splicing
+   (pre-speed):
+
+   ```bash
+   ffmpeg -i chN.mp3 -af "silenceremove=stop_periods=-1:stop_duration=1.2:stop_threshold=-50dB" chN_capped.mp3
+   ```
+
+2. **Splice the tags in.** Generate one 3.0 s silence file at the
+   same sample rate/channels, then concatenate in order
+   `ch1, tag, ch2, tag, ch3` (PCM intermediate, single final
+   encode). Record how many tags you inserted — that count is the
+   expected detection count.
+3. **Speed up** the spliced segment (e.g. `atempo=1.25`). Tags are
+   now ~2.4 s; capped natural pauses are ≤0.96 s.
+4. **Scan for the tags** and read where each pause is:
+
+   ```bash
+   ffmpeg -i seg_sped.mp3 -af silencedetect=noise=-50dB:d=0.5 -f null - 2>&1 | grep silence_
+   # silence_start: 160.198
+   # silence_end: 162.590 | silence_duration: 2.392   <- tag: chapter starts at 162.590
+   # silence_start: 200.110
+   # silence_end: 200.870 | silence_duration: 0.760   <- natural pause, ignore
+   ```
+
+   Keep only silences longer than 1.5 s — those are tags. Check the
+   count matches the inserted count exactly, in order; the k-th tag
+   belongs to the k-th following chapter. A count mismatch means
+   that segment is redone or hand-checked, never indexed by guessing.
+5. **Trim each tag to ~0.8 s** (cut the excess silence inside the
+   tag, e.g. remove `duration − 0.8` seconds starting at
+   `silence_start`), so listeners hear a normal chapter break.
+6. **Recompute chapter starts in the finished file.** Each chapter
+   after a trimmed tag shifts earlier by the total trimmed excess
+   before it:
+
+   ```text
+   final_start(chapter) = silence_end(tag)
+                          − Σ (tag_duration − 0.8) for all tags up to and including its own
+   Example: silence_end 162.590, tag 2.392 → final_start = 162.590 − 1.592 = 160.998
+   ```
+
+   Cross-check with measured durations: finished duration must equal
+   sped duration − Σ trimmed excess (within ~0.05 s), chapter starts
+   must increase monotonically, and a re-scan of the finished file
+   must show a ~0.8 s silence ending at each computed start with
+   speech right after it (title not clipped).
+7. **Write the index row** for each chapter: shard, `HH:MM:SS` of
+   `final_start` inside the shard (segment offset within the shard
+   plus `final_start`), and segment number.
 
 ### 8. Merge into shards
 

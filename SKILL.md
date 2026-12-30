@@ -112,6 +112,21 @@ and get the spec confirmed before batching. Write the confirmed spec
 into the registry. If the spec changes mid-batch, state what happens
 to finished segments and what redoing them costs.
 
+Preflight must run the **full chain**, not just synthesis: synthesise →
+insert chapter markers → detect them one-to-one → trim → speed-adjust
+→ record the measured duration → integrity check. New post-processing
+logic is exactly where untested bugs live; in one production run a
+marker-trimming step referenced an undefined variable, so segment 1
+synthesised fine but the speed step failed — preflight caught it on
+segment 1 instead of segment 500. The sample must also include a
+**short chapter-boundary fragment** (see §2): fragments are naturally
+short, and a script-length check with a 5-minute floor will reject a
+legitimate ~4-minute fragment. Relax the floor for fragments (for
+example 1–15 minutes) and prove a short fragment passes during
+preflight. Post-processing errors go to the failure log and stop the
+batch for a root-cause fix; never let every segment collide with the
+same bug.
+
 ### 1. Obtain the source text
 
 Get a clean plain-text copy of the work through whatever route the user
@@ -135,6 +150,16 @@ segment order is playback order. Respect the cap strictly — an
 oversized segment is a known synthesis-failure trigger (see Failure
 prevention). Chapter-aligned segmentation is what makes an accurate
 chapter time index possible later.
+
+**Segmentation acceptance check (verify the manifest before any other
+work):** segment count should be ≈ total spoken characters ÷ 3,970,
+and mean segment length should land in the 3,600–4,000 band. If the
+mean deviates by more than ~10%, stop and re-segment before annotating
+or synthesising. A real failure mode: segmenting one chapter per
+segment when chapters average ~2,200 characters produced 1,459
+segments instead of ~794 — double the synthesis requests, double the
+time and rate-limit exposure, for no benefit. The manifest check takes
+seconds; discovering it mid-batch costs hours.
 
 ### 3. Annotate speakers
 
@@ -506,6 +531,28 @@ characters awaiting confirmation. During long batches, report
 progress as completed/total and percent, per work if several run
 together.
 
+**Pipeline parallelism — never serialise what can overlap.**
+Annotation, synthesis, merging/uploading, verification, and index
+preparation run as a pipeline: whichever stage finishes a unit hands
+it to the next immediately. Report intermediate results as soon as
+they exist — annotation sample accuracy when the spot-check finishes,
+first-shard verification when it lands — instead of waiting for the
+whole book; finish with one summary report at the end.
+
+**First-shard stability verification.** As soon as shard 1 is uploaded
+and visible in the destination listing, verify the *uploaded artefact
+itself* (pull it back from the destination, ideally on a second
+machine, while synthesis of later shards continues): marker detection
+matches inserted markers one-to-one; ASR spot-checks of chapter-title
+onset times against the computed index seconds; chapter order and
+coverage complete with no truncation; maximum silence and trimmed
+marker length (~0.8 s); annotation accuracy reported alongside. The
+verdict answers "is this method stable?" — if not, stop and fix the
+root cause rather than running a whole book on a broken method.
+Repeat a lighter spot-check per shard, and delete pulled audio and
+temporary files on the verification machine as soon as each check
+finishes, keeping only the numbers.
+
 ### 11. Retention and cleanup
 
 Keep for incremental continuation and index recomputation, and never
@@ -683,6 +730,21 @@ embedded paths, accounts, or credentials.
 See [examples/](examples/) for a de-identified walkthrough: a sample
 registry, an annotated segment, and the expected progress/completion
 report shapes.
+
+## Lessons log (self-improvement loop)
+
+Every production run that surfaces a new problem updates this skill
+before the next run. Record each lesson in the work's progress notes
+and, when it generalises, here — in this shape: date, pipeline step,
+symptom with numbers, root cause, fix applied, and the preventive gate
+added (manifest acceptance check, preflight case, lint rule, or
+verification step). Keep only reusable gates and checks; one-off
+chronology does not belong in the skill. The segmentation acceptance
+check (§2), the short-fragment preflight case (§0), full-chain
+preflight (§0), and first-shard stability verification (§10) all
+entered the skill this way, from a single run where each failure was
+caught early precisely because a gate existed — or added because one
+didn't.
 
 ## Limitations
 

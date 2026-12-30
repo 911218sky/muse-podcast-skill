@@ -1,6 +1,6 @@
 ---
 name: muse-podcast
-description: Convert long-form fiction into multi-voice podcast-style audio (narrator plus male/female character voices, optional supporting voices) with a resumable, verified pipeline. Use when the user asks to turn a novel or serialised story into audio, continue converting new chapters, or fix a stalled text-to-speech batch. Do not use for short one-off voice notes or for summarising a story instead of reading it verbatim.
+description: Convert long-form fiction into multi-voice podcast-style audio (narrator plus male/female character voices, optional supporting voices) with a resumable, verified pipeline, an accurate per-chapter time index, and silence-marker chapter localisation. Use when the user asks to turn a novel or serialised story into audio, continue converting new chapters, build or repair a chapter time index, or fix a stalled text-to-speech batch. Do not use for short one-off voice notes or for summarising a story instead of reading it verbatim.
 license: AGPL-3.0
 compatibility: Requires a multi-speaker TTS service or local TTS engine, ffmpeg, and Python 3 for the bundled helper scripts.
 ---
@@ -37,6 +37,11 @@ verbatim reading.
 5. **Report measured numbers.** Progress as completed/total segments and
    percent; speed from observed output, labelled as an estimate when it
    is one.
+6. **Chapter times are measured, not estimated.** A chapter index built
+   from character-count proportions drifts by minutes and must never be
+   presented as accurate. Chapter start times come from accumulated
+   measured audio durations, cross-checked with silence markers (see
+   Chapter time index).
 
 ## Voice model
 
@@ -119,12 +124,17 @@ site-specific downloader.
 
 ### 2. Segment
 
-Split into segments of roughly 3,600–4,000 spoken characters each.
-Prefer chapter boundaries, then paragraph boundaries; never split
+Split into segments of roughly 3,600–4,000 spoken characters each,
+aligned to chapter boundaries: a chapter title sits at the start of a
+segment, and a segment contains whole chapters only (one or several,
+accumulating whole chapters up to the size target). Only a single
+chapter longer than the cap may be split at a paragraph boundary, and
+the manifest must mark that chapter as spanning segments. Never split
 mid-sentence. Number segments with zero-padded sequence numbers;
 segment order is playback order. Respect the cap strictly — an
 oversized segment is a known synthesis-failure trigger (see Failure
-prevention).
+prevention). Chapter-aligned segmentation is what makes an accurate
+chapter time index possible later.
 
 ### 3. Annotate speakers
 
@@ -142,6 +152,25 @@ model returns only a unit-to-label map that the script applies. In one
 measured sample this cut annotation tokens by roughly half while
 keeping deterministic-line agreement above 98%. Coverage verification
 (step 4) still applies to every segment.
+
+Validated annotation workflow: fix the two systematic rule-annotator
+errors first (short dialogue must never be merged into narration;
+quotes spanning segments/lines must be rejoined, not demoted to
+narration), run parallel model lanes in up to three rounds over only
+the uncertain units, then sample-check about 12 segments from the
+front, middle, and back, line by line. **Do not start synthesis until
+the sampled speaker-label error rate is below 5%** (measured: 4.9%
+over 573 lines with this workflow, versus 35–38% for the earlier
+approach). Below the gate, fix annotation first — never synthesise
+anyway to save time.
+
+Chat-message formats need explicit boundaries: in
+`【Name】: message` / `Name: message` layouts, narration after a
+message (timestamps, "a few seconds later, X replied", …) must be
+split back to the narrator, anchored on where each message's text
+actually ends rather than on a cue-word list. System messages
+(task/status panels, counters) are always narration, never a
+character voice.
 
 ### 4. Verify coverage
 
@@ -178,6 +207,21 @@ automatically; a runner can stall silently. Resume state is derived
 from the completed-audio listing, and the missing-segment list is
 recomputed, not trusted from memory.
 
+Long batches need output-based supervision, not process-based: a
+watchdog checks every ~60 seconds that completed-segment/file counts
+are actually growing (a live process proves nothing — background
+runners can be reaped silently with no error), and restarts a stalled
+runner idempotently (skip finished segments, recompute the missing
+list). Every long-running component takes a single-instance lock
+(e.g. non-blocking `flock`), and starting anything requires a
+preflight check of same-name process counts, lock state, and current
+output count — never start a second copy. On rate limiting (429),
+back off from ~90 seconds, doubling, and retry the *same* segment;
+never skip ahead and hammer the limit. Work the missing-segment queue
+in ascending segment order so the earliest unfinished shard is
+completed first instead of leaving a gap behind finished later
+segments.
+
 ### 7. Speed adjustment (optional, spec-driven)
 
 If the confirmed spec includes a speed factor (1.25x is a common
@@ -188,6 +232,53 @@ loss, keep the source sample rate, and remember format ceilings (step
 0). Duration estimates divide by the speed factor; note the factor in
 the registry and in reports.
 
+Record every segment's *actual* post-speed duration with `ffprobe`
+and append it to `logs/sped_durations.jsonl` (segment, duration,
+chapter range), kept permanently. Never substitute original
+duration ÷ speed factor or a character-count proportion — silence
+trimming changes the real duration.
+
+### 7b. Chapter silence markers (multi-chapter segments)
+
+When one segment contains several chapters, per-turn durations are
+not available from a TTS service that returns one audio file per
+segment, so chapter boundaries inside the segment need a detectable
+marker. Punctuation does not work: TTS has no pause markup, and an
+ellipsis marker produced only one 0.30 s silence in a 4-chapter test
+and none ≥0.65 s in an 8-chapter test. The validated method splices
+real silence:
+
+1. Synthesise per chapter (or splice at chapter boundaries).
+2. First cap natural silence inside each chapter to ≤1.2 s before
+   speed adjustment (`silenceremove`, threshold −50 dB; a planted
+   2.5 s natural pause capped to ~1.22 s in testing).
+3. Then splice a fixed **3.0 s** silence marker before each chapter
+   title. After this point, never run long-silence trimming again —
+   it would eat the markers.
+4. After 1.25x speed adjustment the marker is ~2.4 s while capped
+   natural silence is ≤0.96 s. Detect with `silencedetect`
+   (noise=−50 dB) using a >1.5 s threshold. The detected count must
+   match the inserted count one-to-one, checked chapter by chapter;
+   any mismatch means redo or hand-check that segment. Shorter
+   markers (0.8/1.5 s) are detectable in short samples but land too
+   close to natural silence after speed-up; 2.5 s works with less
+   margin. 3.0 s is the default.
+5. Chapter start = marker silence end. Then trim each marker down to
+   ~0.8 s so the finished audio has no long chapter-break pause, and
+   recompute chapter times from the *trimmed* file's measured
+   durations. Duration accumulation is the primary value; markers
+   are the verification. Splice in PCM with a single final encode
+   where possible to avoid generation loss.
+
+Measured accuracy: short sample 4 chapters 3/3 markers, long sample
+8 chapters 7/7, error +0.065 to +0.101 s; on real fiction in three
+groups (dialogue-heavy 6 chapters, narration-heavy 10, mixed 6 —
+22 chapters total) 19/19 markers detected, no misses or false
+positives, chapter-start error +0.035 to +0.048 s, longest natural
+silence 0.960 s against 2.366–2.413 s markers after speed-up. After
+trimming to ~0.8 s, the longest remaining silence in the finished
+files measured 0.928–0.958 s (natural pauses).
+
 ### 8. Merge into shards
 
 Concatenate segments in order with stream copy (no re-encode), unified
@@ -197,17 +288,43 @@ practical default; only the final shard may be smaller) and deliver
 each shard as soon as it fills instead of waiting for the whole work.
 Name shards with sequence and chapter range.
 
-Before delivery, run a silence detection pass on each shard: no silent
-stretch longer than about 2 seconds may ship. If one is found, locate
-the segment, repair or re-synthesise it, and re-merge. Decode-check
-the full shard and confirm total duration equals the sum of segment
-durations (after speed adjustment).
+Trim long silence at segment level during speed adjustment
+(keep ~1.5 s), not after merging — scanning a 12-hour shard to repair
+silence is far more expensive. Segment-level trimming happens before
+marker splicing (step 7b); a segment that cannot be repaired is
+re-synthesised.
+
+Before delivery, every shard must pass a four-part integrity gate;
+failing any part blocks delivery:
+
+1. **Segment count** — every segment belonging to the shard exists;
+   missing segments are re-synthesised first.
+2. **Duration match** — shard duration equals the sum of its
+   segments' post-speed durations within a few seconds; a
+   minutes-level gap means truncation.
+3. **Tail segment present** — the shard's last segment is really in.
+4. **Chapter coverage** — the filename's chapter range matches the
+   actual first/last chapters, through the shard's final chapter.
+
+A silence check or a filename/manifest glance is not an integrity
+check — a truncated shard passes silence detection. Separately, no
+silent stretch longer than about 2 seconds may ship (markers already
+trimmed per step 7b); decode-check the full shard.
 
 ### 9. Deliver and verify
 
 Upload or copy shards to the location the user specified, all shards of
-one work together, and verify each shard after transfer (checksum
-comparison). Report one delivery reference for the whole work where the
+one work together. Delivery is only complete after reading back the
+destination's own listing: the work's folder exists, every shard is
+visible in the listing, and each size (and LFS oid, where applicable)
+matches local. An upload tool reporting success, or a single-file
+checksum matching, does not prove the file landed where the user can
+see it. Report upload progress per shard — uploaded amount, total,
+percent, measured speed, estimated time remaining — separately from
+"visible in the remote listing"; if the upload tool reports no
+progress, measure it (progress callback, or the uploading process's
+open-file offset) instead of reporting that progress is unavailable.
+Report one delivery reference for the whole work where the
 destination supports it.
 
 ### 10. Report
@@ -222,12 +339,50 @@ together.
 
 ### 11. Retention and cleanup
 
-Keep source text, scripts, and registry for incremental continuation.
+Keep for incremental continuation and index recomputation, and never
+delete: source text, segmentation manifest, annotation scripts,
+`shards.json`, character registry, progress notes,
+`logs/timing.jsonl`, and `logs/sped_durations.jsonl`. The chapter
+time index is recomputed from these records; deleting them makes
+accurate seconds unrecoverable. Cleanup deletes audio only.
 Intermediate audio (per-segment synthesis cache, pre-merge pieces) may
-be deleted after the delivered shards are verified, if that is the
-user's standing preference; never delete the only copy of finished
-audio before delivery is verified, and never touch segments currently
-being synthesised.
+be deleted after the delivered shards are verified in the remote
+listing, if that is the user's standing preference; never delete the
+only copy of finished audio before delivery is verified, and never
+touch segments currently being synthesised.
+
+## Chapter time index
+
+Every work gets a chapter time index (for example in the work's
+README at the delivery location): one row per chapter with shard,
+start time inside that shard as `HH:MM:SS`, and segment number,
+grouped by shard. A chapter spanning two shards is listed in both,
+the second as continuing at `00:00:00`.
+
+Accurate seconds, never ± estimates:
+
+1. Chapter-aligned segmentation (step 2) puts each chapter title at a
+   segment start, or silence markers (step 7b) localise it inside a
+   multi-chapter segment.
+2. Chapter start = accumulated measured post-speed, post-trim
+   segment durations before it (steps 7/7b), exact to the second.
+3. Verify: segment durations sum to shard duration within seconds,
+   times increase monotonically, the last chapter starts before the
+   shard ends, and shard first/last chapters match the filename.
+4. After any continuation or tail-shard merge, recompute the affected
+   shards' index in the same run and update the delivered index.
+
+For older works converted before this discipline, backfill with ASR
+instead of estimating: a small model (e.g. faster-whisper `base`)
+is enough to locate spoken chapter titles in standard narration.
+Split audio into ~600 s chunks, run many workers over one shared
+chunk pool across all works, fill missed chapters by fuzzy-matching
+the script title plus opening text against the ASR transcript, and
+only then interpolate between anchors, marking the method in the
+record. Use anonymised numbered directories/filenames on shared
+machines, delete each shard's audio after recognition, and keep only
+the per-chapter times. New works never use ASR for this — measured
+durations and markers are exact by construction.
 
 ## Incremental continuation (new chapters only)
 
@@ -246,6 +401,37 @@ When new chapters appear for a work already converted:
 
 Old chapters are not reconverted and assigned voices do not change
 unless the user explicitly asks.
+
+Tail-shard rule: before continuing, measure the last shard. Under
+the ~900 MB floor it is unfilled; at or over it, it is full.
+
+- Unfilled: fetch the old shard back, verify its hash against the
+  delivered copy, and merge the new segments onto it — never open a
+  small tail shard. If the total stays within ~1 GB it all goes into
+  the same shard number with an expanded chapter-range filename.
+- Over ~1 GB combined: split at a segment boundary, fill the old
+  shard first, and put the remainder in the next shard (only the
+  work's final shard may be undersized). Record the split point in
+  the work's index/README.
+- Full: start at the next shard number; add nothing to the old one.
+- The rebuilt shard passes full decode, silence, duration, and
+  integrity checks; upload and read back size/oid *before* deleting
+  the old filename (same commit where the destination supports it,
+  never delete first). Verify chapter continuity, then update the
+  chapter index, the work README (last shard name/size/continuation
+  state), and any catalogue listing in the same run.
+- Only one worker touches a work's tail shard at a time; announce
+  before starting, never upload in parallel to the same range.
+
+Splitting work across multiple workers: the coordinator first emits a
+shard manifest fixing, per shard, shard number, filename, segment
+range, chapter range, and responsible worker. Divide by whole
+shards with boundaries on shard edges — no half shards, no
+supplementary shard numbers. Changing a boundary means recomputing
+the manifest and notifying everyone; each shard is merged and
+uploaded by its assigned worker only, and completion is verified
+against the remote listing (shard count, filenames, chapter
+continuity, size/oid).
 
 ## Failure prevention
 
@@ -304,8 +490,12 @@ prevention at segmentation/annotation time, not retries.
 | Speed factor | 1.0 (1.25 common) | Only if confirmed in preflight spec |
 | Shard target | 900 MB–1 GB | Only the last shard may be smaller |
 | Max silence | 2 s | Longer silence must be repaired before delivery |
-| Rate-limit backoff | ~90 s | Then retry; reduce lanes if it recurs |
+| Rate-limit backoff | ~90 s, doubling | Retry the same segment; never skip ahead |
 | Stall detection | ~10 min | No completions → inspect and restart lanes |
+| Annotation error gate | <5% sampled | 12 segments front/middle/back before synthesis |
+| Natural silence cap | ≤1.2 s pre-speed | Before marker splicing, −50 dB |
+| Chapter marker | 3.0 s pre-speed | ~2.4 s at 1.25x; detect >1.5 s, count one-to-one |
+| Marker trim | ~0.8 s in finished audio | Then recompute chapter times from measured durations |
 
 ## Helper scripts
 

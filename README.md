@@ -4,8 +4,10 @@ An agent skill for converting long-form fiction into multi-voice
 podcast-style audio: a narrator plus male/female character voices
 (with optional supporting voices), read verbatim, segment by segment,
 with coverage verification, rate-limit-aware parallel synthesis,
-silence checking, sharded delivery, and incremental continuation when
-new chapters appear.
+silence checking, sharded delivery, an accurate per-chapter time
+index (measured durations plus silence-marker chapter localisation,
+19/19 markers and 0.035–0.048 s error in real-fiction testing), and
+incremental continuation when new chapters appear.
 
 The skill is the pipeline and the hard-won operating rules around a
 text-to-speech service; bring your own TTS service or local engine.
@@ -38,6 +40,14 @@ text-to-speech service; bring your own TTS service or local engine.
   segment from stalling the batch.
 - **Measured, not promised.** Speed and progress are reported from
   observed output; estimates are labelled as estimates.
+- **Chapter times are exact, not proportioned.** Chapter-aligned
+  segmentation, per-segment measured durations, and 3.0 s silence
+  markers (trimmed to ~0.8 s in the finished audio) localise every
+  chapter to the second; character-count estimates are never passed
+  off as accurate.
+- **Delivery means visible.** A shard counts as delivered only when
+  the destination's own listing shows it with matching size/oid —
+  an upload tool's success message is not proof.
 
 ## Requirements
 

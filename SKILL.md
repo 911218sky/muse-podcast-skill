@@ -371,6 +371,14 @@ positives, chapter-start error +0.035 to +0.048 s, longest natural
 silence 0.960 s against 2.366–2.413 s markers after speed-up. After
 trimming to ~0.8 s, the longest remaining silence in the finished
 files measured 0.928–0.958 s (natural pauses).
+The same sequence was also validated end to end on a second,
+locally hosted voice-clone TTS engine (4 real chapters, ~3,700
+characters): longest natural silence 0.428 s before capping,
+markers 3/3, chapter-start error −0.020 to −0.024 s, trimmed
+silence exactly 0.800 s, duration accounting exact. The marker
+step is post-processing and engine-agnostic; without the 1.25x
+speed-up the tag stays 3.0 s and the detection threshold moves
+to roughly >1.8 s.
 
 #### Marker tutorial (tagging a pause so you can find it later)
 

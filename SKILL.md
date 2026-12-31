@@ -310,12 +310,13 @@ boundary goes.
 
 ### 6. Synthesise in parallel, with backoff
 
-Run parallel lanes up to what the TTS service tolerates, and find that
-ceiling empirically: start at 3 lanes; if rate-limit or session-limit
-errors appear, back off to the previous stable level and wait before
-retrying (about 90 seconds for rate limits). Do not hammer a limited
-service — more lanes past the ceiling makes the batch slower, not
-faster. Record per segment: character count, start/end time, elapsed,
+**Synthesis is capped at 2 lanes** (measured 2026-12-31: 2 lanes run
+stably with no rate limiting at ~98 chars/s combined; 3 lanes hit the
+limit again within ~4 minutes). Never raise the lane count on your own;
+only raise it when the user explicitly says so or new measurements prove
+the ceiling moved. Preflight and probe requests count toward the 2 lanes.
+Do not hammer a limited service — more lanes past the ceiling makes the
+batch slower, not faster. Record per segment: character count, start/end time, elapsed,
 audio duration. Synthesis must be resumable: completed segments are
 never redone.
 
@@ -333,9 +334,19 @@ runner idempotently (skip finished segments, recompute the missing
 list). Every long-running component takes a single-instance lock
 (e.g. non-blocking `flock`), and starting anything requires a
 preflight check of same-name process counts, lock state, and current
-output count — never start a second copy. On rate limiting (429),
-back off from ~90 seconds, doubling, and retry the *same* segment;
-never skip ahead and hammer the limit. Work the missing-segment queue
+output count — never start a second copy. The cleaned/completed-segment
+set must include every already-delivered shard's segments, or a restarted
+runner will redo finished work. On rate limiting (429): back off from
+60 seconds, doubling to a 240-second cap plus jitter; move the failed
+segment later in priority so lanes keep working on later segments. A
+single occasional limit only backs off and retries — it does not trip
+the global breaker. When limits repeat with no success in between
+(>=3 with 60 s no success, or >=6 with none), declare a global limit:
+all lanes stop, and a single probe request tests recovery at
+5 -> 10 -> 20 minute intervals (cap 20), never hammering; probe success
+resumes 2 lanes and resets the interval. Log the raw error fragment
+(`error_raw`) so a true 429/session-slot limit is distinguishable from
+a text problem (`language_unsupported`). Work the missing-segment queue
 in ascending segment order so the earliest unfinished shard is
 completed first instead of leaving a gap behind finished later
 segments.
@@ -589,13 +600,17 @@ Accurate seconds, never ± estimates:
    shards' index in the same run and update the delivered index.
 
 For older works converted before this discipline, backfill with ASR
-instead of estimating: a small model (e.g. faster-whisper `base`)
+instead of estimating: a small model (e.g. faster-whisper `small`, cuda int8_float16, 4 workers — measured ~93x realtime, a ~14 h shard in ~9 min)
 is enough to locate spoken chapter titles in standard narration.
 Split audio into ~600 s chunks, run many workers over one shared
 chunk pool across all works, fill missed chapters by fuzzy-matching
 the script title plus opening text against the ASR transcript, and
 only then interpolate between anchors, marking the method in the
-record. Use anonymised numbered directories/filenames on shared
+record. Title matching must tolerate ASR digit dropout and homophones
+(lesson 2026-12-31: chapter 1002 recognised as "102", 1020 with a
+thousands comma, the word for "chapter" misheard) — cross-check
+position, order, and chars-per-second before declaring a chapter
+missing or leaked; an exact-string miss alone is not evidence. Use anonymised numbered directories/filenames on shared
 machines, delete each shard's audio after recognition, and keep only
 the per-chapter times. New works never use ASR for this — measured
 durations and markers are exact by construction.
@@ -699,14 +714,14 @@ prevention at segmentation/annotation time, not retries.
 |---|---|---|
 | Segment size | 3,600–4,000 chars | Hard cap; chapter/paragraph boundaries preferred |
 | Annotation lanes | 8–10 | Overlap with synthesis |
-| Synthesis lanes | 3 | Raise only if no rate limiting; back off on limits |
+| Synthesis lanes | 2 (hard cap) | Measured stable ~98 chars/s; 3 lanes re-trigger limits within minutes; raise only on explicit user instruction or new measurements |
 | Coverage threshold | 99% | Per segment, before synthesis |
 | Max turn length | ~500 chars | After merging same-speaker turns |
 | Min turn length | ~8 chars | Shorter turns merge into neighbours |
 | Speed factor | 1.0 (1.25 common) | Only if confirmed in preflight spec |
 | Shard target | 900 MB–1 GB | Only the last shard may be smaller |
 | Max silence | 2 s | Longer silence must be repaired before delivery |
-| Rate-limit backoff | ~90 s, doubling | Retry the same segment; never skip ahead |
+| Rate-limit backoff | 60 s doubling, 240 s cap + jitter | Failed segment yields priority; global limit -> single probe at 5/10/20 min |
 | Stall detection | ~10 min | No completions → inspect and restart lanes |
 | Annotation error gate | <5% sampled | 12 segments front/middle/back before synthesis |
 | Natural silence cap | ≤1.2 s pre-speed | Before marker splicing, −50 dB |
